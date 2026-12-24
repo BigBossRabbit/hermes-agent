@@ -82,10 +82,10 @@ def _run_json(cli: str, *args: str) -> dict | None:
         )
     except (OSError, subprocess.SubprocessError):
         return None
-    if proc.returncode != 0 or not proc.stdout.strip():
+    if proc.returncode != 0:
         return None
     try:
-        data = json.loads(proc.stdout)
+        data = json.loads(proc.stdout.strip() or "{}")
     except ValueError:
         return None
     return data if isinstance(data, dict) else None
@@ -194,10 +194,15 @@ def evaluate_webapp_routes(settings: Any, node_host: str | None, routes: list[Se
     """Rows for whether Tailscale Serve brings the node's tailnet address to the Webapp listener."""
     if not (settings.enabled or settings.public_url):
         return []
-    tailnet = _public_url_host(settings.public_url)
-    if tailnet is not None:
+    public_url = str(settings.public_url or "").strip()
+    if public_url:
+        tailnet = _public_url_host(public_url)
+        if tailnet is None:
+            # An explicit non-tailnet public URL (Cloudflare Tunnel, reverse proxy) is served
+            # elsewhere; never warn about unrelated Serve routes on this node.
+            return []
         host, port = tailnet
-        url = settings.public_url.strip().rstrip("/")
+        url = public_url.rstrip("/")
         route = next((r for r in routes if r.host == host and r.port == port), None)
         if route is None:
             return _webapp_missing(host, port, url, settings.port)
@@ -261,13 +266,24 @@ def evaluate_room_link_routes(
 
 
 def _api_server_port(config: dict) -> int:
-    """The API server's local port: ``API_SERVER_PORT`` env, then config, then the default."""
+    """The API server's local port: ``API_SERVER_PORT`` env, then every config spelling, then the default."""
     candidates: list[Any] = [os.environ.get("API_SERVER_PORT")]
     gateway = config.get("gateway") if isinstance(config, dict) else None
-    for block in ((gateway or {}).get("platforms"), config.get("platforms")):
-        server = block.get("api_server") if isinstance(block, dict) else None
-        if isinstance(server, dict):
-            candidates.append(server.get("port"))
+    sections: list[Any] = []
+    for container in (gateway, config if isinstance(config, dict) else {}):
+        if not isinstance(container, dict):
+            continue
+        sections.append(container.get("api_server"))
+        platforms = container.get("platforms")
+        if isinstance(platforms, dict):
+            sections.append(platforms.get("api_server"))
+    for section in sections:
+        if not isinstance(section, dict):
+            continue
+        candidates.append(section.get("port"))
+        extra = section.get("extra")
+        if isinstance(extra, dict):
+            candidates.append(extra.get("port"))
     for raw in candidates:
         if raw in (None, ""):
             continue
@@ -315,7 +331,11 @@ def _check_tailscale_serve(should_fix: bool, f: Finding) -> None:
     cli = _tailscale_cli()
     if not cli:
         return
-    routes = serve_routes(_run_json(cli, "serve", "status", "--json"))
+    serve_status = _run_json(cli, "serve", "status", "--json")
+    if serve_status is None:
+        # Daemon down, permission refused or bad output: unknown, not "no route" — stay silent.
+        return
+    routes = serve_routes(serve_status)
     node_host = _node_hostname(cli)
     rows = evaluate_webapp_routes(settings, node_host, routes)
     rows += evaluate_room_link_routes(room_link_url, node_host, routes, _api_server_port(config))

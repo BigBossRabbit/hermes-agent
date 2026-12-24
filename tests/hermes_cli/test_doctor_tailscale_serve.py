@@ -52,6 +52,15 @@ def test_webapp_route_ok_when_port_443_reaches_webapp():
     assert rows[0].issue == ""
 
 
+def test_webapp_non_tailnet_public_url_is_silent():
+    """A Cloudflare Tunnel / reverse-proxy public URL is not served by Tailscale Serve; an
+    unrelated Serve 443 route on this node must never produce a warning or a reset suggestion."""
+    routes = _routes(**{f"{NODE}__443": "http://127.0.0.1:8091"})
+    settings = _settings(public_url="https://hermes.example.com")
+    assert remote.evaluate_webapp_routes(settings, NODE, routes) == []
+    assert remote.evaluate_webapp_routes(settings, NODE, []) == []
+
+
 def test_webapp_public_url_without_serve_route_warns():
     rows = remote.evaluate_webapp_routes(_settings(public_url=f"https://{NODE}"), NODE, [])
 
@@ -112,6 +121,28 @@ def test_api_server_port_env_then_config_then_default(monkeypatch):
     assert remote._api_server_port({"gateway": {"platforms": {"api_server": {"port": 9000}}}}) == 9100
 
 
+def test_api_server_port_reads_every_documented_config_spelling(monkeypatch):
+    monkeypatch.delenv("API_SERVER_PORT", raising=False)
+    assert remote._api_server_port({"gateway": {"api_server": {"port": 9000}}}) == 9000
+    assert remote._api_server_port({"platforms": {"api_server": {"extra": {"port": 9001}}}}) == 9001
+    assert remote._api_server_port({"gateway": {"api_server": {"extra": {"port": 9002}}}}) == 9002
+    assert remote._api_server_port({"api_server": {"port": 9003}}) == 9003
+
+
+def test_run_json_blank_stdout_is_empty_status_and_failure_is_none(monkeypatch):
+    def fake_run(*args, **kwargs):
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr(remote.subprocess, "run", fake_run)
+    assert remote._run_json("tailscale", "serve", "status", "--json") == {}
+
+    monkeypatch.setattr(remote.subprocess, "run", lambda *a, **k: SimpleNamespace(returncode=1, stdout='{"Web": {}}', stderr=""))
+    assert remote._run_json("tailscale", "serve", "status", "--json") is None
+
+    monkeypatch.setattr(remote.subprocess, "run", lambda *a, **k: SimpleNamespace(returncode=0, stdout="not json", stderr=""))
+    assert remote._run_json("tailscale", "serve", "status", "--json") is None
+
+
 def test_check_prints_rows_and_records_manual_issue(monkeypatch, capsys):
     serve_status = {"Web": {f"{NODE}:443": {"Handlers": {"/": {"Proxy": "http://127.0.0.1:8091"}}}}}
     status = {"Self": {"DNSName": f"{NODE}."}}
@@ -132,6 +163,19 @@ def test_check_prints_rows_and_records_manual_issue(monkeypatch, capsys):
     assert f"Tailscale Serve sends https://{NODE} to 127.0.0.1:8091, not the Hermes Webapp (http://127.0.0.1:9120)" in out
     assert len(finding.manual_issues) == 1 and "tailscale serve reset" in finding.manual_issues[0]
     assert calls == [("serve", "status", "--json"), ("status", "--json")]
+
+
+def test_check_silent_when_serve_status_unavailable(monkeypatch, capsys):
+    """Daemon stopped / permission refused / bad JSON must read as unknown, not as 'no route'."""
+    monkeypatch.setattr(remote, "_config", lambda: {"gateway": {}})
+    monkeypatch.setattr(remote, "_settings", lambda home: _settings(public_url=f"https://{NODE}"))
+    monkeypatch.setattr(remote, "_tailscale_cli", lambda: "/usr/bin/tailscale")
+    monkeypatch.setattr(remote, "_run_json", lambda cli, *args: None)
+
+    finding = remote._check_tailscale_serve(False)
+
+    assert capsys.readouterr().out == ""
+    assert finding.manual_issues == []
 
 
 def test_check_skips_cli_when_webapp_off_and_no_room_link(monkeypatch, capsys):
