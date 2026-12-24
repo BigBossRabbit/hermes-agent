@@ -1,5 +1,7 @@
 """Tests for ``hermes doctor``'s RoomLink readiness rows."""
 
+from pathlib import Path
+
 from hermes_cli import doctor_room_link as room_link
 
 GOOD_KEY = "k" * 32
@@ -51,6 +53,31 @@ def test_approvals_off_warns_with_fix():
     assert "hermes config set approvals.mode smart" in row.issue
 
 
+def test_yaml_boolean_false_approvals_mode_is_off():
+    """YAML 1.1 parses unquoted ``mode: off`` as False; the gateway normalizes it to 'off'."""
+    row = _evaluate(approvals_mode=False)
+    assert row is not None and row.kind == "warn"
+    assert "execution_policy_unsupported" in row.text
+    assert "hermes config set approvals.mode smart" in row.issue
+    # True normalizes to "manual" — approvals are not off.
+    assert _evaluate(approvals_mode=True).kind == "ok"
+
+
+def test_api_server_platform_disabled_warns_even_with_key():
+    row = _evaluate(api_server_enabled=False)
+    assert row is not None and row.kind == "warn"
+    assert "api_server platform is disabled" in row.text
+    assert "api_server_required" in row.text
+    assert "platforms.api_server.enabled" in row.issue
+
+
+def test_yolo_mode_disables_approvals_for_room_link():
+    row = _evaluate(yolo_mode=True)
+    assert row is not None and row.kind == "warn"
+    assert "HERMES_YOLO_MODE" in row.text and "execution_policy_unsupported" in row.text
+    assert "Unset HERMES_YOLO_MODE" in row.issue
+
+
 def test_missing_endpoint_warns_endpoint_required():
     row = _evaluate(room_link_url=None)
     assert row is not None and row.kind == "warn"
@@ -72,11 +99,29 @@ def test_ready_and_checks_run_in_room_link_order():
     assert _evaluate(api_key=None, approvals_mode="off", home_writable=False).text.count("api_server_required") == 1
 
 
-def _patch_check(monkeypatch, *, config, api_key, home, secret=True, writable=True):
+def test_room_link_url_inherits_root_endpoint_for_named_profile(monkeypatch):
+    monkeypatch.delenv("HERMES_ROOM_LINK_URL", raising=False)
+    monkeypatch.setattr(room_link, "_home", lambda: Path("/tmp/root/profiles/coder"))
+    monkeypatch.setattr(room_link, "_profile_name", lambda home: "coder")
+    monkeypatch.setattr("hermes_constants.get_default_hermes_root", lambda: Path("/tmp/root"))
+    monkeypatch.setattr(room_link, "_root_room_link_url", lambda root: "https://root.tail123.ts.net/")
+
+    assert room_link._room_link_url({"gateway": {}}) == "https://root.tail123.ts.net/p/coder"
+    assert room_link._room_link_url(
+        {"gateway": {"room_link_url": "https://own.tail123.ts.net"}}
+    ) == "https://own.tail123.ts.net"
+
+    monkeypatch.setattr(room_link, "_profile_name", lambda home: "default")
+    assert room_link._room_link_url({"gateway": {}}) is None
+
+
+def _patch_check(monkeypatch, *, config, api_key, home, secret=True, writable=True, enabled=True, yolo=False):
     monkeypatch.setattr(room_link, "_config", lambda: config)
     monkeypatch.setattr(room_link, "_home", lambda: home)
     monkeypatch.setattr(room_link, "_room_link_url", lambda cfg: (cfg.get("gateway") or {}).get("room_link_url"))
     monkeypatch.setattr(room_link, "_approvals_mode", lambda cfg: (cfg.get("approvals") or {}).get("mode"))
+    monkeypatch.setattr(room_link, "_api_server_enabled", lambda: enabled)
+    monkeypatch.setattr(room_link, "_yolo_mode", lambda: yolo)
     if api_key is None:
         monkeypatch.delenv("API_SERVER_KEY", raising=False)
     else:
